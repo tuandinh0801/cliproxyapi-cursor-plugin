@@ -128,7 +128,7 @@ func (s *requestScope) do(ctx context.Context, method, url string, h http.Header
 		Headers http.Header `json:"headers"`
 		ID      string      `json:"stream_id"`
 	}
-	err := s.call("host.http.do_stream", map[string]any{"operation_id": opened.ID, "method": method, "url": url, "headers": h, "body": payload, "wire_profile": map[string]any{"http1_only": true}}, &response)
+	err := s.call("host.http.do_stream", map[string]any{"operation_id": opened.ID, "method": method, "url": url, "headers": h, "body": payload}, &response)
 	if err != nil {
 		_ = b.Close()
 		return nil, err

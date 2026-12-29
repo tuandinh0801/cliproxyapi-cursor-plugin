@@ -267,6 +267,7 @@ func (f *toolFixture) respond(ctx context.Context, req mockRequest) (mockRespons
 }
 func TestNativeToolResultContinuationRebuildsHistory(t *testing.T) {
 	p := newTestRuntime(t)
+	p.useHostRun = true
 	h := newMockHost(t)
 	fixture := &toolFixture{runs: map[string]*fixtureRun{}}
 	h.respond = fixture.respond
@@ -319,6 +320,7 @@ func TestNativeStreamFailurePreservesUpstreamStatus(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			p := newTestRuntime(t)
+			p.useHostRun = true
 			h := newMockHost(t)
 			h.respond = func(_ context.Context, req mockRequest) (mockResponse, error) {
 				if strings.HasSuffix(req.URL, "RunSSE") {

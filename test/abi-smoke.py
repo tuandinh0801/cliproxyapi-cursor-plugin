@@ -134,7 +134,7 @@ try:
     assert quota["result"]["subscription"]["plan"] == "Pro"
     assert quota["result"]["groups"][0]["buckets"][0]["remainingFraction"] == 0.75
     assert len(http_requests) == 3
-    assert all(req["wire_profile"]["http1_only"] for req in http_requests)
+    assert all(not (req.get("wire_profile") or {}).get("http1_only") for req in http_requests)
     assert not buffers and not streams, "CPA callback buffers or streams leaked"
     print("C ABI smoke test passed (registration, auth parsing, quota HTTP callbacks, status mapping, buffer ownership, shutdown).")
 finally:

@@ -85,8 +85,8 @@ func (h *syntheticHost) call(method string, raw []byte) ([]byte, error) {
 		h.mu.Unlock()
 		return hostResult(map[string]any{"operation_id": id}), nil
 	case "host.http.do_stream":
-		if !req.WireProfile.HTTP1 {
-			return nil, fmt.Errorf("missing host HTTP/1.1 profile")
+		if req.WireProfile.HTTP1 {
+			return nil, fmt.Errorf("unexpected http1_only wire profile (forces DisableKeepAlives in CPA)")
 		}
 		h.mu.Lock()
 		h.requests = append(h.requests, req.URL)
@@ -222,6 +222,7 @@ func TestCursorExecutionUsesHostRunSSEAndBidiAppend(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", format, stream), func(t *testing.T) {
 				w := newTestRuntime(t)
+				w.useHostRun = true
 				host := newSyntheticHost(t, "execute-context")
 				payload := base64.StdEncoding.EncodeToString([]byte(`{"model":"fixture-model","messages":[{"role":"user","content":"hello"}]}`))
 				req, _ := json.Marshal(map[string]any{"host_callback_id": host.context, "StorageJSON": syntheticCredentials(), "Format": format, "Model": "cursor/fixture-model", "Payload": payload, "stream_id": "downstream"})

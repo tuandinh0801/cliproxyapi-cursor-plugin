@@ -3,7 +3,18 @@
 Connect Cursor to CLIProxyAPI with streaming, images, tool calls and quota reporting.
 Uses CPA's global proxy and request logging. Native Go plugin; no Node.js runtime required.
 
+Maintained fork of [spancerxing/cliproxyapi-cursor-plugin](https://github.com/spancerxing/cliproxyapi-cursor-plugin) keeping plugin ID `spx-cursor` as a drop-in replacement for existing CPA deployments.
+
 [中文说明](README_CN.md)
+
+## What's new in v0.1.4
+
+- **Persistent HTTP/2 bidirectional streaming** over `/agent.v1.AgentService/Run` with connection reuse and automatic fallback to pooled HTTP/1.1 `RunSSE`/`BidiAppend`.
+- **Regional edge discovery** via `GetServerConfig` (defaulting immediately to `agentn.global.api5.cursor.sh` with async discovery and regional-error retry).
+- **Inline `pre_fetched_blobs`** (protobuf field 17, 4 MiB cap) to eliminate extra blob fetch round-trips.
+- **Deterministic `conversation_id`** across multi-turn chats for better prompt/context reuse.
+- **Asynchronous `TurnEnded` stream teardown** so `[DONE]` returns immediately without waiting on trailing cleanup.
+- **Keep-alive host HTTP callbacks**: dropped `http1_only` from CPA host HTTP requests so CPA no longer disables connection keep-alives.
 
 ## Store installation
 
@@ -14,7 +25,7 @@ plugins:
   enabled: true
   dir: /opt/cpa/plugins
   store-sources:
-    - "https://raw.githubusercontent.com/spancerxing/cliproxyapi-cursor-plugin/main/registry.json"
+    - "https://raw.githubusercontent.com/tuandinh0801/cliproxyapi-cursor-plugin/main/registry.json"
 ```
 
 Install **Cursor** in CPA's store. Release builds target Linux AMD64/ARM64,
@@ -27,13 +38,21 @@ Once listed in the official registry, the third-party source is optional.
 Requires Go 1.23+, a C compiler and Make. Build on the same OS and CPU architecture as CPA:
 
 ```sh
-git clone https://github.com/spancerxing/cliproxyapi-cursor-plugin.git
+git clone https://github.com/tuandinh0801/cliproxyapi-cursor-plugin.git
 cd cliproxyapi-cursor-plugin
 make build
 ```
 
 Output in `dist/`: `spx-cursor.so` on Linux, `spx-cursor.dll` on Windows, or `spx-cursor.dylib` on macOS.
 Windows builds require a matching MinGW toolchain.
+
+To cross-build the Linux `amd64` shared library from macOS or another host using Docker (`golang:1.26-bookworm`):
+
+```sh
+make build-linux-amd64
+```
+
+This outputs `dist/spx-cursor-linux-amd64.so`.
 
 ## Install in CPA
 

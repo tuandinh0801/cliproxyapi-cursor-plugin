@@ -315,11 +315,23 @@ func toolDefinition(t chatTool) protobuf {
 func cursorEnvironment() protobuf {
 	return protobuf(nil).text(1, runtime.GOOS).text(2, os.TempDir()).text(10, "UTC")
 }
+
+const maxPrefetchedBlobBytes = 4 << 20
+
 func buildRun(conv chatConversation, tools []chatTool, model modelResolution, id string) ([]byte, map[string][]byte) {
 	blobs := map[string][]byte{}
+	type blobEntry struct {
+		sum  []byte
+		data []byte
+	}
+	ordered := make([]blobEntry, 0, len(conv.Messages)+2)
 	put := func(data []byte) []byte {
 		sum := sha256.Sum256(data)
-		blobs[hex.EncodeToString(sum[:])] = data
+		key := hex.EncodeToString(sum[:])
+		if _, exists := blobs[key]; !exists {
+			blobs[key] = data
+			ordered = append(ordered, blobEntry{sum: append([]byte(nil), sum[:]...), data: data})
+		}
 		return sum[:]
 	}
 	var state protobuf
@@ -347,10 +359,26 @@ func buildRun(conv chatConversation, tools []chatTool, model modelResolution, id
 	for _, p := range model.Params {
 		requested = requested.bytes(3, protobuf(nil).text(1, p.ID).text(2, p.Value))
 	}
-	run := protobuf(nil).bytes(1, state).bytes(2, action).bytes(3, details).bytes(4, mcp).text(5, id).bytes(9, requested).uint(19, 1)
+	run := protobuf(nil).bytes(1, state).bytes(2, action).bytes(3, details).bytes(4, mcp).text(5, id).bytes(9, requested)
+	prefetchedBytes := 0
+	for _, entry := range ordered {
+		if prefetchedBytes+len(entry.data) > maxPrefetchedBlobBytes {
+			continue
+		}
+		prefetchedBytes += len(entry.data)
+		run = run.bytes(17, protobuf(nil).bytes(1, entry.sum).bytes(2, entry.data))
+	}
+	run = run.uint(19, 1)
 	return protobuf(nil).bytes(1, run), blobs
 }
-func conversationID(chat chatRequest, req rpcRequest) string {
+func uuidFromSHA256(sum [32]byte) string {
+	b := sum[:16]
+	b[6] = (b[6] & 15) | 64
+	b[8] = (b[8] & 63) | 128
+	h := hex.EncodeToString(b)
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+func conversationID(chat chatRequest, req rpcRequest, modelID string) string {
 	session := chat.PromptCacheKey
 	if session == "" {
 		for _, key := range []string{"canonical_session_id", "execution_session_id", "derived_session_id"} {
@@ -359,9 +387,6 @@ func conversationID(chat chatRequest, req rpcRequest) string {
 			}
 		}
 	}
-	if session == "" {
-		return randomID()
-	}
 	var first any
 	for _, m := range chat.Messages {
 		if str(m["role"]) == "user" {
@@ -369,10 +394,23 @@ func conversationID(chat chatRequest, req rpcRequest) string {
 			break
 		}
 	}
-	sum := sha256.Sum256([]byte("cursor conversation\x00" + req.AuthID + "\x00" + session + "\x00" + string(encodeJSON(first))))
-	b := sum[:16]
-	b[6] = (b[6] & 15) | 64
-	b[8] = (b[8] & 63) | 128
-	h := hex.EncodeToString(b)
-	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+	if session != "" {
+		return uuidFromSHA256(sha256.Sum256([]byte("cursor conversation\x00" + req.AuthID + "\x00" + session + "\x00" + string(encodeJSON(first)))))
+	}
+	if first == nil {
+		return randomID()
+	}
+	systems := []string{}
+	for _, m := range chat.Messages {
+		if role := str(m["role"]); role == "system" || role == "developer" {
+			if text := textOf(m["content"]); text != "" {
+				systems = append(systems, text)
+			}
+		}
+	}
+	systemHash := ""
+	if len(systems) > 0 {
+		systemHash = digest(strings.Join(systems, "\n\n"))
+	}
+	return uuidFromSHA256(sha256.Sum256([]byte("cursor conversation\x00" + req.AuthID + "\x00" + modelID + "\x00" + systemHash + "\x00" + string(encodeJSON(first)))))
 }

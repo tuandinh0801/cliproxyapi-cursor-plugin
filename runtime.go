@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-const version = "0.1.3"
+const version = "0.1.4"
 const pluginID = "spx-cursor"
-const pluginLogo = "https://raw.githubusercontent.com/spancerxing/cliproxyapi-cursor-plugin/main/assets/cursor.png"
+const pluginLogo = "https://raw.githubusercontent.com/tuandinh0801/cliproxyapi-cursor-plugin/main/assets/cursor.png"
 const cursorAPI = "https://api2.cursor.sh"
 const clientVersion = "cli-2026.09.23-86fc751"
 const maxWireBytes = 64 << 20
@@ -104,6 +104,7 @@ type rpcRequest struct {
 	Payload        []byte
 	CallbackID     string `json:"host_callback_id"`
 	StreamID       string `json:"stream_id"`
+	ConfigYAML     []byte `json:"config_yaml"`
 }
 
 func parseRequest(raw []byte, method string) (rpcRequest, error) {
@@ -131,24 +132,52 @@ func parseRequest(raw []byte, method string) (rpcRequest, error) {
 }
 
 type pluginRuntime struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	mu             sync.Mutex
-	closed         bool
-	scopes         map[*requestScope]struct{}
-	logins         map[string]*loginFlow
-	managementBase string
-	resourceBase   string
-	models         map[string]modelCache
-	keys           map[string]keyCache
-	now            func() time.Time
+	ctx              context.Context
+	cancel           context.CancelFunc
+	mu               sync.Mutex
+	closed           bool
+	scopes           map[*requestScope]struct{}
+	logins           map[string]*loginFlow
+	managementBase   string
+	resourceBase     string
+	models           map[string]modelCache
+	keys             map[string]keyCache
+	now              func() time.Time
+	transportMu      sync.Mutex
+	clients          map[string]*http.Client
+	clientFactory    func(proxyURL string) *http.Client
+	configProxy      string
+	hostProxy        string
+	agentEndpoints   map[string]agentEndpointCache
+	h1FallbackUntil  map[string]time.Time
+	apiBase          string
+	agentDefaultHost string
+	forceH1          bool
+	useHostRun       bool
 }
 
 func newRuntime() *pluginRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &pluginRuntime{ctx: ctx, cancel: cancel, scopes: make(map[*requestScope]struct{}), logins: make(map[string]*loginFlow), models: make(map[string]modelCache), keys: make(map[string]keyCache), now: time.Now}
+	return &pluginRuntime{
+		ctx:             ctx,
+		cancel:          cancel,
+		scopes:          make(map[*requestScope]struct{}),
+		logins:          make(map[string]*loginFlow),
+		models:          make(map[string]modelCache),
+		keys:            make(map[string]keyCache),
+		now:             time.Now,
+		clients:         make(map[string]*http.Client),
+		agentEndpoints:  make(map[string]agentEndpointCache),
+		h1FallbackUntil: make(map[string]time.Time),
+	}
 }
-func (p *pluginRuntime) stop() { p.mu.Lock(); p.closed = true; p.mu.Unlock(); p.cancel() }
+func (p *pluginRuntime) stop() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	p.cancel()
+	p.closeDirectClients()
+}
 
 func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCaller) (out []byte) {
 	defer func() {
@@ -166,6 +195,9 @@ func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCal
 	if closed {
 		return errorEnvelope(failure(503, "Cursor plugin is shut down"))
 	}
+	if req.Host.ProxyURL != "" {
+		p.setHostProxy(req.Host.ProxyURL)
+	}
 	scope := p.newScope(host, req.CallbackID)
 	defer func() {
 		if scope != nil {
@@ -175,6 +207,9 @@ func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCal
 	var value any
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
+		if len(req.ConfigYAML) > 0 {
+			p.setConfigProxy(parseProxyFromConfigYAML(req.ConfigYAML))
+		}
 		value = registration()
 	case "executor.identifier", "auth.identifier", "quota.identifier":
 		value = map[string]any{"identifier": "cursor"}
@@ -231,7 +266,7 @@ func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCal
 	return resultEnvelope(value)
 }
 func registration() any {
-	return map[string]any{"schema_version": 1, "metadata": map[string]any{"Name": "Cursor", "Version": version, "Author": "spx", "GitHubRepository": "https://github.com/spancerxing/cliproxyapi-cursor-plugin", "Logo": pluginLogo, "ConfigFields": []any{}}, "capabilities": map[string]any{"management_api": true, "auth_provider": true, "model_provider": true, "quota_provider": true, "executor": true, "executor_model_scope": "oauth", "executor_input_formats": []string{"chat-completions"}, "executor_output_formats": []string{"chat-completions"}}}
+	return map[string]any{"schema_version": 1, "metadata": map[string]any{"Name": "Cursor", "Version": version, "Author": "spx", "GitHubRepository": "https://github.com/tuandinh0801/cliproxyapi-cursor-plugin", "Logo": pluginLogo, "ConfigFields": []any{}}, "capabilities": map[string]any{"management_api": true, "auth_provider": true, "model_provider": true, "quota_provider": true, "executor": true, "executor_model_scope": "oauth", "executor_input_formats": []string{"chat-completions"}, "executor_output_formats": []string{"chat-completions"}}}
 }
 func randomID() string {
 	var b [16]byte

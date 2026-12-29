@@ -134,12 +134,17 @@ func (p *pluginRuntime) parseAuth(req rpcRequest) (any, error) {
 	return map[string]any{"Handled": true, "Auth": record}, nil
 }
 func (p *pluginRuntime) token(s *requestScope, req rpcRequest) (string, error) {
+	return p.tokenWithProxyPolicy(s, req, false)
+}
+func (p *pluginRuntime) tokenWithProxyPolicy(s *requestScope, req rpcRequest, allowAccountProxy bool) (string, error) {
 	auth, stored, err := storedCredential(req)
 	if err != nil {
 		return "", err
 	}
-	if err = checkProxy(req, stored); err != nil {
-		return "", err
+	if !allowAccountProxy {
+		if err = checkProxy(req, stored); err != nil {
+			return "", err
+		}
 	}
 	if auth.Type == "api" {
 		key := digest(auth.Key)

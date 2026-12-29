@@ -65,7 +65,9 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 	if model == "" {
 		model = "cursor/auto"
 	}
-	token, err := p.token(s, req)
+	_, stored, _ := storedCredential(req)
+	proxyURL := p.resolveProxy(req, stored)
+	token, err := p.tokenWithProxyPolicy(s, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -81,8 +83,8 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 	if err != nil {
 		return nil, err
 	}
-	cid := conversationID(chat, req)
-	events := p.run(s, token, resolution, conv, tools, cid)
+	cid := conversationID(chat, req, resolution.ID)
+	events := p.run(s, token, proxyURL, resolution, conv, tools, cid)
 	first, ok := <-events
 	if !ok {
 		return nil, failure(502, "Cursor returned an empty reply")
@@ -91,7 +93,7 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 		for range events {
 		}
 		resolution.Max = true
-		events = p.run(s, token, resolution, conv, tools, cid)
+		events = p.run(s, token, proxyURL, resolution, conv, tools, cid)
 		first, ok = <-events
 	}
 	if !ok {
@@ -102,7 +104,11 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 		}
 		return nil, first.err
 	}
-	responseHeaders := http.Header{"Content-Type": {"application/json"}, "X-Cursor-Continuity": {"stateless; bootstrap=imported-history; transport=CPA-host-HTTP"}}
+	transportHeader := "stateless; bootstrap=imported-history; transport=h2-bidi"
+	if p.useHostRun {
+		transportHeader = "stateless; bootstrap=imported-history; transport=CPA-host-HTTP"
+	}
+	responseHeaders := http.Header{"Content-Type": {"application/json"}, "X-Cursor-Continuity": {transportHeader}}
 	id := "chatcmpl-" + strings.ReplaceAll(randomID(), "-", "")
 	created := p.now().Unix()
 	if stream {
@@ -213,8 +219,8 @@ func streamReply(s *requestScope, streamID string, events <-chan runEvent, first
 	closeStream(err)
 }
 
-func (p *pluginRuntime) run(s *requestScope, token string, model modelResolution, conv chatConversation, tools []chatTool, cid string) <-chan runEvent {
-	events := make(chan runEvent, 1)
+func (p *pluginRuntime) run(s *requestScope, token, proxyURL string, model modelResolution, conv chatConversation, tools []chatTool, cid string) <-chan runEvent {
+	events := make(chan runEvent, 8)
 	go func() {
 		defer close(events)
 		ctx, cancel := context.WithCancel(s.ctx)
@@ -227,126 +233,190 @@ func (p *pluginRuntime) run(s *requestScope, token string, model modelResolution
 				return false
 			}
 		}
-		requestID := randomID()
-		h := headers(token)
-		h.Set("Content-Type", "application/connect+proto")
-		h.Set("Accept-Encoding", "identity")
-		h.Set("X-Cursor-Streaming", "true")
-		h.Set("X-Request-Id", requestID)
-		h.Set("X-Cursor-Agent-Allowed-Tools", "mcp_tool_call,get_mcp_tools_tool_call")
 		first, blobs := buildRun(conv, tools, model, cid)
-		queue := make(chan []byte, 32)
-		var queued atomic.Int64
-		send := func(data []byte) error {
-			if len(data) > maxWireBytes {
-				return failure(413, "Cursor outbound frame exceeds the size limit")
-			}
-			if queued.Add(int64(len(data))) > maxWireBytes {
-				queued.Add(-int64(len(data)))
-				return failure(503, "Cursor outbound queue limit exceeded")
-			}
-			select {
-			case queue <- data:
-				return nil
-			case <-ctx.Done():
-				queued.Add(-int64(len(data)))
-				return ctx.Err()
-			}
-		}
-		if err := send(first); err != nil {
-			emit(runEvent{err: err})
+		if p.useHostRun {
+			p.runViaHost(ctx, s, token, first, blobs, tools, conv.Estimate, emit)
 			return
 		}
-		senderDone := make(chan struct{})
-		senderError := make(chan error, 1)
-		go func() {
-			defer close(senderDone)
-			heartbeat := time.NewTicker(5 * time.Second)
-			defer heartbeat.Stop()
-			var seq uint64
-			for {
-				var data []byte
-				fromQueue := false
+		client := p.directClient(proxyURL)
+		baseURL := p.agentBaseURL(ctx, token, proxyURL, false)
+		apiBase := p.apiBaseURL()
+
+		tryH1 := func() {
+			err := p.runH1Direct(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
+			if err != nil && s.ctx.Err() == nil {
 				select {
-				case <-ctx.Done():
-					return
-				case data = <-queue:
-					fromQueue = true
-				case <-heartbeat.C:
-					data = protobuf(nil).bytes(7, nil)
+				case events <- runEvent{err: err}:
+				case <-s.ctx.Done():
 				}
-				body := protobuf(nil).text(1, hex.EncodeToString(data)).bytes(2, protobuf(nil).text(1, requestID)).uint(3, seq)
-				seq++
-				appendHeaders := h.Clone()
-				appendHeaders.Set("Content-Type", "application/proto")
-				resp, err := s.do(ctx, http.MethodPost, cursorAPI+"/aiserver.v1.BidiService/BidiAppend", appendHeaders, body)
+			}
+		}
+
+		if p.forceH1 || p.h1FallbackActive(baseURL, proxyURL) {
+			tryH1()
+			return
+		}
+
+		err, answered, emitted := p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, emit)
+		if err == nil {
+			return
+		}
+		if !emitted && isRegionalError(err) {
+			p.clearH1Fallback(baseURL, proxyURL)
+			fresh := p.agentBaseURL(ctx, token, proxyURL, true)
+			if fresh != baseURL {
+				baseURL = fresh
+				err, answered, emitted = p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, emit)
 				if err == nil {
-					var raw []byte
-					raw, err = io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
-					_ = resp.Body.Close()
-					if err == nil && len(raw) > maxWireBytes {
-						err = failure(502, "Cursor append response exceeds limit")
-					}
-					if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-						err = connectError(resp.StatusCode, raw)
-					}
-				}
-				if fromQueue {
-					queued.Add(-int64(len(data)))
-				}
-				if err != nil {
-					select {
-					case senderError <- err:
-					default:
-					}
-					cancel()
 					return
 				}
 			}
-		}()
-		defer func() { cancel(); <-senderDone }()
-		resp, err := s.do(ctx, http.MethodPost, cursorAPI+"/agent.v1.AgentService/RunSSE", h, connectFrame(protobuf(nil).text(1, requestID)))
-		if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
-			_ = resp.Body.Close()
-			if readErr != nil {
-				err = readErr
-			} else {
-				err = connectError(resp.StatusCode, raw)
-			}
-		}
-		if err != nil {
-			select {
-			case original := <-senderError:
-				err = original
-			default:
-			}
-			if s.ctx.Err() == nil {
-				select {
-				case events <- runEvent{err: err}:
-				case <-s.ctx.Done():
+			if !emitted && baseURL != apiBase {
+				err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
+				if err == nil {
+					return
 				}
 			}
-			return
 		}
-		defer resp.Body.Close()
-		state := runState{tools: tools, blobs: blobs, seen: map[string]string{}, estimate: conv.Estimate}
-		err = state.decode(resp.Body, send, emit)
-		if err != nil {
-			select {
-			case original := <-senderError:
-				err = original
-			default:
+		if !emitted && !answered {
+			if isH2BlockedError(err) {
+				p.markH1Fallback(baseURL, proxyURL)
+				tryH1()
+				return
 			}
-			if s.ctx.Err() == nil {
-				select {
-				case events <- runEvent{err: err}:
-				case <-s.ctx.Done():
+			if baseURL != apiBase && ctx.Err() == nil {
+				err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
+				if err == nil {
+					return
 				}
+				if !emitted && !answered && isH2BlockedError(err) {
+					p.markH1Fallback(apiBase, proxyURL)
+					tryH1()
+					return
+				}
+			}
+		}
+		if s.ctx.Err() == nil {
+			select {
+			case events <- runEvent{err: err}:
+			case <-s.ctx.Done():
 			}
 		}
 	}()
 	return events
+}
+
+func (p *pluginRuntime) runViaHost(ctx context.Context, s *requestScope, token string, first []byte, blobs map[string][]byte, tools []chatTool, estimate int, emit func(runEvent) bool) {
+	runCtx, cancel := context.WithCancel(ctx)
+	requestID := randomID()
+	h := runStreamHeaders(token, requestID, "application/connect+proto")
+	queue := make(chan []byte, 32)
+	var queued atomic.Int64
+	send := func(data []byte) error {
+		if len(data) > maxWireBytes {
+			return failure(413, "Cursor outbound frame exceeds the size limit")
+		}
+		if queued.Add(int64(len(data))) > maxWireBytes {
+			queued.Add(-int64(len(data)))
+			return failure(503, "Cursor outbound queue limit exceeded")
+		}
+		select {
+		case queue <- data:
+			return nil
+		case <-runCtx.Done():
+			queued.Add(-int64(len(data)))
+			return runCtx.Err()
+		}
+	}
+	if err := send(first); err != nil {
+		cancel()
+		emit(runEvent{err: err})
+		return
+	}
+	senderDone := make(chan struct{})
+	senderError := make(chan error, 1)
+	go func() {
+		defer close(senderDone)
+		heartbeat := time.NewTicker(5 * time.Second)
+		defer heartbeat.Stop()
+		var seq uint64
+		for {
+			var data []byte
+			fromQueue := false
+			select {
+			case <-runCtx.Done():
+				return
+			case data = <-queue:
+				fromQueue = true
+			case <-heartbeat.C:
+				data = protobuf(nil).bytes(7, nil)
+			}
+			body := protobuf(nil).text(1, hex.EncodeToString(data)).bytes(2, protobuf(nil).text(1, requestID)).uint(3, seq)
+			seq++
+			appendHeaders := h.Clone()
+			appendHeaders.Set("Content-Type", "application/proto")
+			resp, err := s.do(runCtx, http.MethodPost, p.apiBaseURL()+"/aiserver.v1.BidiService/BidiAppend", appendHeaders, body)
+			if err == nil {
+				var raw []byte
+				raw, err = io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
+				_ = resp.Body.Close()
+				if err == nil && len(raw) > maxWireBytes {
+					err = failure(502, "Cursor append response exceeds limit")
+				}
+				if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+					err = connectError(resp.StatusCode, raw)
+				}
+			}
+			if fromQueue {
+				queued.Add(-int64(len(data)))
+			}
+			if err != nil {
+				select {
+				case senderError <- err:
+				default:
+				}
+				cancel()
+				return
+			}
+		}
+	}()
+	defer func() { cancel(); <-senderDone }()
+	resp, err := s.do(runCtx, http.MethodPost, p.apiBaseURL()+"/agent.v1.AgentService/RunSSE", h, connectFrame(protobuf(nil).text(1, requestID)))
+	if err == nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			err = readErr
+		} else {
+			err = connectError(resp.StatusCode, raw)
+		}
+	}
+	if err != nil {
+		cancel()
+		select {
+		case original := <-senderError:
+			err = original
+		default:
+		}
+		if s.ctx.Err() == nil {
+			emit(runEvent{err: err})
+		}
+		return
+	}
+	state := runState{tools: tools, blobs: blobs, seen: map[string]string{}, estimate: estimate}
+	err = state.decode(resp.Body, send, emit)
+	cancel()
+	_ = resp.Body.Close()
+	if err != nil {
+		select {
+		case original := <-senderError:
+			err = original
+		default:
+		}
+		if s.ctx.Err() == nil {
+			emit(runEvent{err: err})
+		}
+	}
 }
 func (st *runState) finished() runEvent {
 	usage := st.usage
@@ -426,13 +496,6 @@ func (st *runState) decode(reader io.Reader, send func([]byte) error, emit func(
 					case 14:
 						st.ended = true
 						st.usage = usageFromFields(fs)
-						if st.calls == 0 {
-							if st.wrote == 0 {
-								return failure(502, "Cursor ended a turn without text or tool calls")
-							}
-							emit(st.finished())
-							return nil
-						}
 					case 27:
 						n := pbNum(fs, 1)
 						if f := pbGet(fs, 1); f == nil || f.wire != 0 || n == 0 || n > 100000 {
@@ -483,20 +546,41 @@ func (st *runState) decode(reader io.Reader, send func([]byte) error, emit func(
 							return err
 						}
 					case 3:
+						if setFields, parseErr := pbFields(part.data); parseErr == nil {
+							if bid := pbGet(setFields, 1); bid != nil && len(bid.data) > 0 {
+								if bval := pbGet(setFields, 2); bval != nil && len(bval.data) <= maxWireBytes {
+									if st.blobs == nil {
+										st.blobs = map[string][]byte{}
+									}
+									st.blobs[hex.EncodeToString(bid.data)] = append([]byte(nil), bval.data...)
+								}
+							}
+						}
 						if err = send(protobuf(nil).bytes(3, protobuf(nil).uint(1, id).bytes(3, nil))); err != nil {
 							return err
 						}
 					}
 				}
 			}
-			if done() {
-				if st.calls > 0 {
-					emit(st.finished())
-					return nil
-				}
-				st.listed = 0
-				st.answered = 0
+		}
+		if done() {
+			if st.calls > 0 {
+				emit(st.finished())
+				return nil
 			}
+			st.listed = 0
+			st.answered = 0
+		}
+		if st.ended && (st.listed == 0 || st.calls+st.answered >= st.listed) {
+			if st.calls > 0 {
+				emit(st.finished())
+				return nil
+			}
+			if st.wrote == 0 {
+				return failure(502, "Cursor ended a turn without text or tool calls")
+			}
+			emit(st.finished())
+			return nil
 		}
 	}
 }
