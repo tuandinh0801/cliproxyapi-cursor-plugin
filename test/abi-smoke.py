@@ -119,15 +119,21 @@ try:
     parsed = call("auth.parse", {"RawJSON": base64.b64encode(json.dumps(raw_auth).encode()).decode(), "FileName": "fixture.json"})
     assert parsed["ok"] and parsed["result"]["Auth"]["Provider"] == "cursor"
     assert call("model.static", {})["result"]["Models"] == []
-    assert call("executor.count_tokens", {})["error"]["http_status"] == 501
-    # CPA's canonical "openai" name must reach credential validation rather
+    assert call("executor.http_request", {})["error"]["http_status"] == 501
+    ct = call("executor.count_tokens", {
+        "Format": "claude",
+        "Payload": base64.b64encode(b'{"messages":[{"role":"user","content":"hello"}]}').decode(),
+    })
+    assert ct["ok"] and json.loads(base64.b64decode(ct["result"]["Payload"]))["input_tokens"] > 0, ct
+    # CPA's canonical "openai" and "claude" names must reach credential validation rather
     # than fail at the format guard, for both executor entry points.
-    for method in ("executor.execute", "executor.execute_stream"):
-        result = call(method, {
-            "Format": "openai", "stream_id": "format-check",
-            "Payload": base64.b64encode(b'{"messages":[{"role":"user","content":"hello"}]}').decode(),
-        })
-        assert result["error"]["http_status"] == 401, result
+    for fmt in ("openai", "claude"):
+        for method in ("executor.execute", "executor.execute_stream"):
+            result = call(method, {
+                "Format": fmt, "stream_id": "format-check",
+                "Payload": base64.b64encode(b'{"messages":[{"role":"user","content":"hello"}]}').decode(),
+            })
+            assert result["error"]["http_status"] == 401, result
     oauth = {"type": "cursor", "cursor_auth": {"type": "oauth", "access": "synthetic-abi-token", "refresh": "none", "expires": 9999999999999}}
     quota = call("quota.fetch", {"host_callback_id": "abi-quota-context", "storage_json": base64.b64encode(json.dumps(oauth).encode()).decode()})
     assert quota["ok"], quota

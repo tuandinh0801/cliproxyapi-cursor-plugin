@@ -22,7 +22,7 @@ func TestExecutorChatCompletionsFormatCompatibility(t *testing.T) {
 		}
 	}
 	p := newTestRuntime(t)
-	for _, format := range []string{"responses", "openai-response", "claude", "gemini"} {
+	for _, format := range []string{"responses", "openai-response", "gemini"} {
 		for _, method := range []string{"executor.execute", "executor.execute_stream"} {
 			result := invokeNative(t, p, method, map[string]any{
 				"Format": format, "Payload": []byte(`{"messages":[{"role":"user","content":"hello"}]}`),

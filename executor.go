@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -21,14 +23,29 @@ type runEvent struct {
 	usage           map[string]any
 	err             error
 }
+
+type ttftBreakdown struct {
+	serverFirstTokenMs  float64
+	preStreamSetupMs    float64
+	waitForFirstEventMs float64
+	providerTTFTMs      float64
+	slowPoolWaitMs      float64
+}
+
 type runState struct {
 	wrote, said, calls, answered, listed int
 	ended                                bool
+	modelCallDone                        bool
+	stepHadExec                          bool
 	usage                                map[string]any
 	tools                                []chatTool
 	blobs                                map[string][]byte
 	seen                                 map[string]string
 	estimate                             int
+	pendingExecs                         []pendingToolExec
+	checkpoint                           []byte
+	textBuf                              strings.Builder
+	ttft                                 ttftBreakdown
 }
 
 var maxModeRequired = regexp.MustCompile(`(?i)max[ _]mode[ _]required|requires max mode`)
@@ -45,8 +62,13 @@ func isChatCompletionsFormat(format string) bool {
 }
 
 func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (any, error) {
-	if !isChatCompletionsFormat(req.Format) {
-		return nil, failure(400, "Expected OpenAI Chat Completions format (openai); received %q", req.Format)
+	rawFormat := req.Format
+	if strings.TrimSpace(rawFormat) == "" && strings.TrimSpace(req.SourceFormat) != "" {
+		rawFormat = req.SourceFormat
+	}
+	claudeMode := isClaudeFormat(rawFormat)
+	if !claudeMode && !isChatCompletionsFormat(rawFormat) {
+		return nil, failure(400, "Expected OpenAI Chat Completions (openai) or Anthropic Messages (claude) format; received %q", rawFormat)
 	}
 	if stream && req.StreamID == "" {
 		return nil, failure(400, "Host stream_id is required")
@@ -54,10 +76,22 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 	if len(req.Payload) > maxWireBytes {
 		return nil, failure(413, "Cursor request exceeds size limit")
 	}
+
 	var chat chatRequest
-	if err := json.Unmarshal(req.Payload, &chat); err != nil || len(chat.Messages) == 0 {
-		return nil, failure(400, "Expected a nonempty Chat Completions messages array")
+	var tools []chatTool
+	var err error
+	if claudeMode {
+		chat, tools, err = parseClaudeRequest(req.Payload)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := json.Unmarshal(req.Payload, &chat); err != nil || len(chat.Messages) == 0 {
+			return nil, failure(400, "Expected a nonempty Chat Completions messages array")
+		}
+		tools = toolsOf(chat)
 	}
+
 	model := req.Model
 	if model == "" {
 		model = chat.Model
@@ -71,20 +105,27 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 	if err != nil {
 		return nil, err
 	}
-	entries, catalogErr := p.catalog(s, token)
+	entries, catalogErr := p.catalogWithProxy(s, token, proxyURL)
 	if catalogErr != nil {
 		p.mu.Lock()
 		entries = p.models[digest(token)].Entries
 		p.mu.Unlock()
 	}
-	resolution := resolveModel(entries, model, chat.ReasoningEffort, chat.ServiceTier)
-	tools := toolsOf(chat)
+	// Per user constraint (#24): keep fast=false strictly (pass "" for tier so
+	// standard mode is always selected and Cursor fast-mode credits are not burned).
+	resolution := resolveModel(entries, model, chat.ReasoningEffort, "")
 	conv, err := conversation(chat, tools)
 	if err != nil {
 		return nil, err
 	}
 	cid := conversationID(chat, req, resolution.ID)
-	events := p.run(s, token, proxyURL, resolution, conv, tools, cid)
+	cont := extractToolContinuation(chat, tools)
+	authID := req.AuthID
+	if authID == "" {
+		authID = digest(token)[:16]
+	}
+
+	events, continuityMode := p.run(s, authID, token, proxyURL, resolution, conv, tools, cid, cont)
 	first, ok := <-events
 	if !ok {
 		return nil, failure(502, "Cursor returned an empty reply")
@@ -93,7 +134,7 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 		for range events {
 		}
 		resolution.Max = true
-		events = p.run(s, token, proxyURL, resolution, conv, tools, cid)
+		events, continuityMode = p.run(s, authID, token, proxyURL, resolution, conv, tools, cid, nil)
 		first, ok = <-events
 	}
 	if !ok {
@@ -104,11 +145,50 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 		}
 		return nil, first.err
 	}
-	transportHeader := "stateless; bootstrap=imported-history; transport=h2-bidi"
-	if p.useHostRun {
-		transportHeader = "stateless; bootstrap=imported-history; transport=CPA-host-HTTP"
-	}
+
+	transportHeader := continuityMode
 	responseHeaders := http.Header{"Content-Type": {"application/json"}, "X-Cursor-Continuity": {transportHeader}}
+	if claudeMode {
+		msgID := "msg_" + strings.ReplaceAll(randomID(), "-", "")
+		if stream {
+			responseHeaders.Set("Content-Type", "text/event-stream")
+			responseHeaders.Set("Cache-Control", "no-cache")
+			go streamClaudeReply(s, req.StreamID, events, first, msgID, model)
+			return map[string]any{"headers": responseHeaders}, nil
+		}
+		var content, reasoning strings.Builder
+		var calls []map[string]any
+		stop := "stop"
+		var usage map[string]any
+		apply := func(ev runEvent) error {
+			if ev.err != nil {
+				return ev.err
+			}
+			content.WriteString(ev.text)
+			reasoning.WriteString(ev.reasoning)
+			if ev.tool != nil {
+				call := copyMap(ev.tool)
+				delete(call, "index")
+				calls = append(calls, call)
+			}
+			if ev.stop != "" {
+				stop = ev.stop
+				usage = ev.usage
+			}
+			return nil
+		}
+		if err = apply(first); err != nil {
+			return nil, err
+		}
+		for ev := range events {
+			if err = apply(ev); err != nil {
+				return nil, err
+			}
+		}
+		body := buildClaudeResponse(msgID, model, reasoning.String(), content.String(), calls, stop, usage)
+		return map[string]any{"Payload": encodeJSON(body), "Headers": responseHeaders}, nil
+	}
+
 	id := "chatcmpl-" + strings.ReplaceAll(randomID(), "-", "")
 	created := p.now().Unix()
 	if stream {
@@ -159,6 +239,7 @@ func (p *pluginRuntime) execute(s *requestScope, req rpcRequest, stream bool) (a
 	}
 	return map[string]any{"Payload": encodeJSON(body), "Headers": responseHeaders}, nil
 }
+
 func copyMap(m map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range m {
@@ -166,6 +247,7 @@ func copyMap(m map[string]any) map[string]any {
 	}
 	return out
 }
+
 func streamReply(s *requestScope, streamID string, events <-chan runEvent, first runEvent, id, model string, created int64) {
 	defer s.close()
 	closeStream := func(err error) {
@@ -219,8 +301,60 @@ func streamReply(s *requestScope, streamID string, events <-chan runEvent, first
 	closeStream(err)
 }
 
-func (p *pluginRuntime) run(s *requestScope, token, proxyURL string, model modelResolution, conv chatConversation, tools []chatTool, cid string) <-chan runEvent {
-	events := make(chan runEvent, 8)
+func (p *pluginRuntime) run(
+	s *requestScope,
+	authID, token, proxyURL string,
+	model modelResolution,
+	conv chatConversation,
+	tools []chatTool,
+	cid string,
+	cont *toolContinuation,
+) (<-chan runEvent, string) {
+	tokenHash := digest(token)
+	toolsHash := toolsDigest(tools)
+	meta := h2RunMeta{
+		authID:      authID,
+		tokenDigest: tokenHash,
+		cid:         cid,
+		model:       model,
+		toolsHash:   toolsHash,
+		baseMsgs:    conv.Messages,
+	}
+
+	continuity := "stateless; bootstrap=imported-history; transport=h2-bidi"
+	if p.useHostRun {
+		continuity = "stateless; bootstrap=imported-history; transport=CPA-host-HTTP"
+	}
+
+	// 1. Try parked H2 session for pure tool-call continuations (0 KV_GET_BLOB RTTs!).
+	var parkedEvents chan runEvent
+	if !p.useHostRun && !p.forceH1 && cont != nil && p.sessions != nil {
+		resEvents := make(chan runEvent, 16)
+		res := &sessionResume{
+			ctx:            s.ctx,
+			results:        cont.Results,
+			events:         resEvents,
+			baseMessages:   conv.Messages,
+			baseDigest:     messagesDigest(conv.Messages),
+			conversationID: cid,
+			estimate:       conv.Estimate,
+		}
+		if p.sessions.claim(authID, tokenHash, model, toolsHash, cont, res) {
+			parkedEvents = resEvents
+			continuity = "parked-h2; bootstrap=live-tool-continuation; transport=h2-bidi"
+		}
+	}
+
+	// 2. Check cross-turn ConversationCheckpointUpdate match (when not resuming parked H2).
+	var cpMatch *checkpointMatch
+	if parkedEvents == nil && !p.useHostRun && !p.forceH1 && p.checkpoints != nil {
+		if m, ok := p.checkpoints.match(authID, tokenHash, cid, model, toolsHash, conv); ok {
+			cpMatch = m
+			continuity = "checkpoint; bootstrap=resume-action; transport=h2-bidi"
+		}
+	}
+
+	events := make(chan runEvent, 16)
 	go func() {
 		defer close(events)
 		ctx, cancel := context.WithCancel(s.ctx)
@@ -233,77 +367,126 @@ func (p *pluginRuntime) run(s *requestScope, token, proxyURL string, model model
 				return false
 			}
 		}
-		first, blobs := buildRun(conv, tools, model, cid)
-		if p.useHostRun {
-			p.runViaHost(ctx, s, token, first, blobs, tools, conv.Estimate, emit)
-			return
-		}
-		client := p.directClient(proxyURL)
-		baseURL := p.agentBaseURL(ctx, token, proxyURL, false)
-		apiBase := p.apiBaseURL()
 
-		tryH1 := func() {
-			err := p.runH1Direct(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
-			if err != nil && s.ctx.Err() == nil {
-				select {
-				case events <- runEvent{err: err}:
-				case <-s.ctx.Done():
+		// Forward parked H2 events; transparently fall back to fresh Run on pre-output error!
+		if parkedEvents != nil {
+			parkedEmitted := false
+			fallback := false
+			for ev := range parkedEvents {
+				if errors.Is(ev.err, errParkedFallback) && !parkedEmitted {
+					fallback = true
+					break
 				}
-			}
-		}
-
-		if p.forceH1 || p.h1FallbackActive(baseURL, proxyURL) {
-			tryH1()
-			return
-		}
-
-		err, answered, emitted := p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, emit)
-		if err == nil {
-			return
-		}
-		if !emitted && isRegionalError(err) {
-			p.clearH1Fallback(baseURL, proxyURL)
-			fresh := p.agentBaseURL(ctx, token, proxyURL, true)
-			if fresh != baseURL {
-				baseURL = fresh
-				err, answered, emitted = p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, emit)
-				if err == nil {
+				if ev.text != "" || ev.reasoning != "" || ev.tool != nil || ev.stop != "" {
+					parkedEmitted = true
+				}
+				if !emit(ev) {
 					return
 				}
 			}
-			if !emitted && baseURL != apiBase {
-				err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
-				if err == nil {
-					return
-				}
-			}
-		}
-		if !emitted && !answered {
-			if isH2BlockedError(err) {
-				p.markH1Fallback(baseURL, proxyURL)
-				tryH1()
+			if !fallback {
 				return
 			}
-			if baseURL != apiBase && ctx.Err() == nil {
-				err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, emit)
-				if err == nil {
-					return
-				}
-				if !emitted && !answered && isH2BlockedError(err) {
-					p.markH1Fallback(apiBase, proxyURL)
-					tryH1()
-					return
-				}
+			// Drain any residual events after fallback trigger.
+			for range parkedEvents {
 			}
 		}
-		if s.ctx.Err() == nil {
+
+		runFresh := func(first []byte, blobs map[string][]byte) (error, bool) {
+			if p.useHostRun {
+				p.runViaHost(ctx, s, token, first, blobs, tools, conv.Estimate, emit)
+				return nil, true
+			}
+			client := p.directClient(proxyURL)
+			baseURL := p.agentBaseURL(ctx, token, proxyURL, false)
+			apiBase := p.apiBaseURL()
+
+			tryH1 := func() (error, bool) {
+				emittedH1 := false
+				err := p.runH1Direct(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, func(ev runEvent) bool {
+					if ev.text != "" || ev.reasoning != "" || ev.tool != nil || ev.stop != "" {
+						emittedH1 = true
+					}
+					return emit(ev)
+				})
+				return err, emittedH1
+			}
+
+			if p.forceH1 || p.h1FallbackActive(baseURL, proxyURL) {
+				return tryH1()
+			}
+
+			err, answered, emitted := p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, meta, emit)
+			if err == nil {
+				return nil, emitted
+			}
+			if !emitted && isRegionalError(err) {
+				p.markAgentRegionalRejected(token, baseURL)
+				p.clearH1Fallback(baseURL, proxyURL)
+				fresh := p.agentBaseURL(ctx, token, proxyURL, true)
+				if fresh != baseURL {
+					baseURL = fresh
+					err, answered, emitted = p.runH2(ctx, client, baseURL, token, first, blobs, tools, conv.Estimate, meta, emit)
+					if err == nil {
+						return nil, emitted
+					}
+				}
+				if !emitted && baseURL != apiBase {
+					err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, meta, emit)
+					if err == nil {
+						return nil, emitted
+					}
+				}
+			}
+			if !emitted && !answered {
+				if isH2BlockedError(err) {
+					p.markH1Fallback(baseURL, proxyURL)
+					return tryH1()
+				}
+				if baseURL != apiBase && ctx.Err() == nil {
+					err, answered, emitted = p.runH2(ctx, client, apiBase, token, first, blobs, tools, conv.Estimate, meta, emit)
+					if err == nil {
+						return nil, emitted
+					}
+					if !emitted && !answered && isH2BlockedError(err) {
+						p.markH1Fallback(apiBase, proxyURL)
+						return tryH1()
+					}
+				}
+			}
+			return err, emitted
+		}
+
+		// Try Checkpoint ResumeAction first if matched; transparently fall back to
+		// full stateless Run on any pre-output error!
+		if cpMatch != nil {
+			resumeFirst, resumeBlobs := buildResumeRun(cpMatch.checkpointRaw, cpMatch.blobs, cpMatch.newUserMsgs, conv.Last, tools, model, cid)
+			err, emitted := runFresh(resumeFirst, resumeBlobs)
+			if err == nil {
+				return
+			}
+			p.checkpoints.delete(authID, cid)
+			if emitted || ctx.Err() != nil {
+				if s.ctx.Err() == nil {
+					select {
+					case events <- runEvent{err: err}:
+					case <-s.ctx.Done():
+					}
+				}
+				return
+			}
+		}
+
+		first, blobs := buildRun(conv, tools, model, cid)
+		err, _ := runFresh(first, blobs)
+		if err != nil && s.ctx.Err() == nil {
 			select {
 			case events <- runEvent{err: err}:
 			case <-s.ctx.Done():
 			}
 		}
 	}()
-	return events
+	return events, continuity
 }
 
 func (p *pluginRuntime) runViaHost(ctx context.Context, s *requestScope, token string, first []byte, blobs map[string][]byte, tools []chatTool, estimate int, emit func(runEvent) bool) {
@@ -418,6 +601,22 @@ func (p *pluginRuntime) runViaHost(ctx context.Context, s *requestScope, token s
 		}
 	}
 }
+
+func (st *runState) resetForNextStep(estimate int) {
+	st.wrote = 0
+	st.said = 0
+	st.calls = 0
+	st.answered = 0
+	st.listed = 0
+	st.ended = false
+	st.modelCallDone = false
+	st.stepHadExec = false
+	st.usage = nil
+	st.pendingExecs = nil
+	st.textBuf.Reset()
+	st.estimate = estimate
+}
+
 func (st *runState) finished() runEvent {
 	usage := st.usage
 	if usage == nil {
@@ -431,6 +630,7 @@ func (st *runState) finished() runEvent {
 	}
 	return runEvent{stop: stop, usage: usage}
 }
+
 func usageFromFields(fs []pbField) map[string]any {
 	input, output, read, write, reason := pbNum(fs, 1), pbNum(fs, 2), pbNum(fs, 3), pbNum(fs, 4), pbNum(fs, 5)
 	out := map[string]any{"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output, "prompt_tokens_details": map[string]any{"cached_tokens": read, "cache_write_tokens": write}}
@@ -439,155 +639,288 @@ func usageFromFields(fs []pbField) map[string]any {
 	}
 	return out
 }
-func (st *runState) decode(reader io.Reader, send func([]byte) error, emit func(runEvent) bool) error {
-	done := func() bool { return st.listed > 0 && st.calls+st.answered >= st.listed }
-	for {
-		data, end, err := readConnectFrame(reader)
-		if err != nil {
-			if errors.Is(err, io.EOF) && st.calls > 0 {
-				emit(st.finished())
-				return nil
-			}
-			if errors.Is(err, io.EOF) {
-				return failure(502, "Cursor reply broke off before turn completion")
-			}
-			return err
-		}
-		if end {
-			if err = connectError(200, data); err != nil {
+
+// usageFromModelCallCompleted decodes InteractionUpdate.model_call_completed (f31):
+// input=2, output=3, cache_read=4, cache_write=5, reasoning=6.
+func usageFromModelCallCompleted(fs []pbField) map[string]any {
+	input, output, read, write, reason := pbNum(fs, 2), pbNum(fs, 3), pbNum(fs, 4), pbNum(fs, 5), pbNum(fs, 6)
+	out := map[string]any{"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output, "prompt_tokens_details": map[string]any{"cached_tokens": read, "cache_write_tokens": write}}
+	if reason > 0 {
+		out["completion_tokens_details"] = map[string]any{"reasoning_tokens": reason}
+	}
+	return out
+}
+
+func (st *runState) handleKV(data []byte, send func([]byte) error) error {
+	fs, err := pbFields(data)
+	if err != nil {
+		return err
+	}
+	id := pbNum(fs, 1)
+	for _, part := range fs {
+		switch part.number {
+		case 2:
+			want, err := pbFields(part.data)
+			if err != nil {
 				return err
 			}
-			if st.wrote == 0 && st.calls == 0 {
-				return failure(502, "Cursor returned an empty reply")
+			key := hex.EncodeToString([]byte(pbText(want, 1)))
+			var result protobuf
+			if blob, ok := st.blobs[key]; ok {
+				result = result.bytes(1, blob)
+			} else {
+				result = result.bytes(2, protobuf(nil).text(1, "blob not found"))
 			}
-			emit(st.finished())
-			return nil
+			if err = send(protobuf(nil).bytes(3, protobuf(nil).uint(1, id).bytes(2, result))); err != nil {
+				return err
+			}
+		case 3:
+			if setFields, parseErr := pbFields(part.data); parseErr == nil {
+				if bid := pbGet(setFields, 1); bid != nil && len(bid.data) > 0 {
+					if bval := pbGet(setFields, 2); bval != nil && len(bval.data) <= maxWireBytes {
+						if st.blobs == nil {
+							st.blobs = map[string][]byte{}
+						}
+						st.blobs[hex.EncodeToString(bid.data)] = append([]byte(nil), bval.data...)
+					}
+				}
+			}
+			if err = send(protobuf(nil).bytes(3, protobuf(nil).uint(1, id).bytes(3, nil))); err != nil {
+				return err
+			}
 		}
-		fields, err := pbFields(data)
-		if err != nil {
-			return err
+	}
+	return nil
+}
+
+func (st *runState) handleTTFTBreakdown(data []byte) {
+	fs, err := pbFields(data)
+	if err != nil {
+		return
+	}
+	for _, f := range fs {
+		if f.wire != 1 || len(f.data) != 8 {
+			continue
 		}
-		for _, field := range fields {
-			switch field.number {
-			case 1:
-				updates, err := pbFields(field.data)
+		v := math.Float64frombits(binary.LittleEndian.Uint64(f.data))
+		switch f.number {
+		case 1:
+			st.ttft.serverFirstTokenMs = v
+		case 2:
+			st.ttft.preStreamSetupMs = v
+		case 3:
+			st.ttft.waitForFirstEventMs = v
+		case 4:
+			st.ttft.providerTTFTMs = v
+		case 5:
+			st.ttft.slowPoolWaitMs = v
+		}
+	}
+}
+
+// applyBackgroundFrame processes frames while parked, draining tail, or waiting
+// for ModelCallCompletedUpdate (f31) after tool calls.
+func (st *runState) applyBackgroundFrame(data []byte, send func([]byte) error, captureUsage bool) error {
+	fields, err := pbFields(data)
+	if err != nil {
+		return err
+	}
+	for _, field := range fields {
+		switch field.number {
+		case 1:
+			updates, err := pbFields(field.data)
+			if err != nil {
+				return err
+			}
+			for _, update := range updates {
+				fs, err := pbFields(update.data)
 				if err != nil {
 					return err
 				}
-				for _, update := range updates {
-					fs, err := pbFields(update.data)
-					if err != nil {
-						return err
-					}
-					switch update.number {
-					case 1:
-						text := pbText(fs, 1)
-						st.said += len(text)
-						st.wrote += len(text)
-						if text != "" && !emit(runEvent{text: text}) {
-							return context.Canceled
-						}
-					case 4:
-						text := pbText(fs, 1)
-						st.said += len(text)
-						if text != "" && !emit(runEvent{reasoning: text}) {
-							return context.Canceled
-						}
-					case 14:
-						st.ended = true
+				switch update.number {
+				case 14:
+					st.ended = true
+					if captureUsage && st.usage == nil {
 						st.usage = usageFromFields(fs)
-					case 27:
-						n := pbNum(fs, 1)
-						if f := pbGet(fs, 1); f == nil || f.wire != 0 || n == 0 || n > 100000 {
-							return failure(502, "Invalid Cursor tool batch count")
-						}
-						if st.listed > 0 && st.listed != int(n) {
-							return failure(502, "Conflicting Cursor tool batch counts")
-						}
-						st.listed = int(n)
 					}
-				}
-			case 2:
-				call, counted, err := st.exec(field.data, send)
-				if err != nil {
-					return err
-				}
-				if call != nil {
-					call["index"] = st.calls
-					st.calls++
-					st.said += len(str(object(call["function"])["arguments"]))
-					if !emit(runEvent{tool: call}) {
-						return context.Canceled
-					}
-				} else if counted {
-					st.answered++
-				}
-			case 4:
-				fs, err := pbFields(field.data)
-				if err != nil {
-					return err
-				}
-				id := pbNum(fs, 1)
-				for _, part := range fs {
-					switch part.number {
-					case 2:
-						want, err := pbFields(part.data)
-						if err != nil {
-							return err
-						}
-						key := hex.EncodeToString([]byte(pbText(want, 1)))
-						var result protobuf
-						if blob, ok := st.blobs[key]; ok {
-							result = result.bytes(1, blob)
-						} else {
-							result = result.bytes(2, protobuf(nil).text(1, "blob not found"))
-						}
-						if err = send(protobuf(nil).bytes(3, protobuf(nil).uint(1, id).bytes(2, result))); err != nil {
-							return err
-						}
-					case 3:
-						if setFields, parseErr := pbFields(part.data); parseErr == nil {
-							if bid := pbGet(setFields, 1); bid != nil && len(bid.data) > 0 {
-								if bval := pbGet(setFields, 2); bval != nil && len(bval.data) <= maxWireBytes {
-									if st.blobs == nil {
-										st.blobs = map[string][]byte{}
-									}
-									st.blobs[hex.EncodeToString(bid.data)] = append([]byte(nil), bval.data...)
-								}
-							}
-						}
-						if err = send(protobuf(nil).bytes(3, protobuf(nil).uint(1, id).bytes(3, nil))); err != nil {
-							return err
-						}
+				case 31:
+					if captureUsage {
+						st.usage = usageFromModelCallCompleted(fs)
+						st.modelCallDone = true
 					}
 				}
 			}
+		case 3:
+			st.checkpoint = append([]byte(nil), field.data...)
+		case 4:
+			if err := st.handleKV(field.data, send); err != nil {
+				return err
+			}
+		case 8:
+			st.handleTTFTBreakdown(field.data)
 		}
-		if done() {
-			if st.calls > 0 {
-				emit(st.finished())
-				return nil
-			}
-			st.listed = 0
-			st.answered = 0
+	}
+	return nil
+}
+
+// applyFrame processes one Connect frame during an active step.
+// When allowEarlyFinish is true (H2 with tail drain), a text-final
+// ModelCallCompletedUpdate (f31) returns stepEarlyTextDone immediately.
+func (st *runState) applyFrame(msg connectFrameMsg, send func([]byte) error, emit func(runEvent) bool, allowEarlyFinish bool) (stepOutcome, error) {
+	if msg.err != nil {
+		if errors.Is(msg.err, io.EOF) && st.calls > 0 {
+			return stepTurnDone, nil
 		}
-		if st.ended && (st.listed == 0 || st.calls+st.answered >= st.listed) {
-			if st.calls > 0 {
-				emit(st.finished())
-				return nil
+		if errors.Is(msg.err, io.EOF) {
+			return stepContinue, failure(502, "Cursor reply broke off before turn completion")
+		}
+		return stepContinue, msg.err
+	}
+	if msg.end {
+		if err := connectError(200, msg.data); err != nil {
+			return stepContinue, err
+		}
+		if st.wrote == 0 && st.calls == 0 {
+			return stepContinue, failure(502, "Cursor returned an empty reply")
+		}
+		return stepTurnDone, nil
+	}
+	fields, err := pbFields(msg.data)
+	if err != nil {
+		return stepContinue, err
+	}
+	sawF31 := false
+	for _, field := range fields {
+		switch field.number {
+		case 1:
+			updates, err := pbFields(field.data)
+			if err != nil {
+				return stepContinue, err
 			}
-			if st.wrote == 0 {
-				return failure(502, "Cursor ended a turn without text or tool calls")
+			for _, update := range updates {
+				fs, err := pbFields(update.data)
+				if err != nil {
+					return stepContinue, err
+				}
+				switch update.number {
+				case 1:
+					text := pbText(fs, 1)
+					st.said += len(text)
+					st.wrote += len(text)
+					st.textBuf.WriteString(text)
+					if text != "" && !emit(runEvent{text: text}) {
+						return stepContinue, context.Canceled
+					}
+				case 4:
+					text := pbText(fs, 1)
+					st.said += len(text)
+					if text != "" && !emit(runEvent{reasoning: text}) {
+						return stepContinue, context.Canceled
+					}
+				case 14:
+					st.ended = true
+					st.usage = usageFromFields(fs)
+				case 27:
+					n := pbNum(fs, 1)
+					if f := pbGet(fs, 1); f == nil || f.wire != 0 || n == 0 || n > 100000 {
+						return stepContinue, failure(502, "Invalid Cursor tool batch count")
+					}
+					if st.listed > 0 && st.listed != int(n) {
+						return stepContinue, failure(502, "Conflicting Cursor tool batch counts")
+					}
+					st.listed = int(n)
+					st.stepHadExec = true
+				case 31:
+					st.usage = usageFromModelCallCompleted(fs)
+					sawF31 = true
+				}
 			}
+		case 2:
+			call, pexec, counted, err := st.exec(field.data, send)
+			if err != nil {
+				return stepContinue, err
+			}
+			if call != nil {
+				call["index"] = st.calls
+				st.calls++
+				st.stepHadExec = true
+				if pexec != nil {
+					st.pendingExecs = append(st.pendingExecs, *pexec)
+				}
+				st.said += len(str(object(call["function"])["arguments"]))
+				if !emit(runEvent{tool: call}) {
+					return stepContinue, context.Canceled
+				}
+			} else if counted {
+				st.answered++
+				st.stepHadExec = true
+			}
+		case 3:
+			st.checkpoint = append([]byte(nil), field.data...)
+		case 4:
+			if err := st.handleKV(field.data, send); err != nil {
+				return stepContinue, err
+			}
+		case 8:
+			st.handleTTFTBreakdown(field.data)
+		}
+	}
+
+	done := st.listed > 0 && st.calls+st.answered >= st.listed
+	if done {
+		if st.calls > 0 {
+			if sawF31 {
+				st.modelCallDone = true
+			}
+			return stepToolsReady, nil
+		}
+		// All listed execs were internal (e.g. exec(36) McpState); continue run.
+		st.listed = 0
+		st.answered = 0
+	}
+
+	if sawF31 {
+		if st.stepHadExec {
+			// This f31 belongs to a step that ran an internal exec (e.g. McpState);
+			// Cursor will continue to the next model step. Reset stepHadExec so a
+			// subsequent text-final f31 can finish early.
+			st.stepHadExec = false
+		} else if allowEarlyFinish && st.calls == 0 && st.listed == 0 && st.wrote > 0 {
+			st.modelCallDone = true
+			return stepEarlyTextDone, nil
+		}
+	}
+
+	if st.ended && (st.listed == 0 || st.calls+st.answered >= st.listed) {
+		if st.calls > 0 {
+			return stepTurnDone, nil
+		}
+		if st.wrote == 0 {
+			return stepContinue, failure(502, "Cursor ended a turn without text or tool calls")
+		}
+		return stepTurnDone, nil
+	}
+	return stepContinue, nil
+}
+
+func (st *runState) decode(reader io.Reader, send func([]byte) error, emit func(runEvent) bool) error {
+	for {
+		data, end, err := readConnectFrame(reader)
+		outcome, aerr := st.applyFrame(connectFrameMsg{data: data, end: end, err: err}, send, emit, false)
+		if aerr != nil {
+			return aerr
+		}
+		if outcome != stepContinue {
 			emit(st.finished())
 			return nil
 		}
 	}
 }
-func (st *runState) exec(data []byte, send func([]byte) error) (map[string]any, bool, error) {
+
+func (st *runState) exec(data []byte, send func([]byte) error) (map[string]any, *pendingToolExec, bool, error) {
 	fs, err := pbFields(data)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	id := pbNum(fs, 1)
 	execID := pbText(fs, 15)
@@ -598,21 +931,21 @@ func (st *runState) exec(data []byte, send func([]byte) error) (map[string]any, 
 		}
 		return closeExec()
 	}
-	unavailable := func() (map[string]any, bool, error) {
+	unavailable := func() (map[string]any, *pendingToolExec, bool, error) {
 		if err := send(protobuf(nil).bytes(5, protobuf(nil).bytes(2, protobuf(nil).uint(1, id).text(2, "not available")))); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
-		return nil, true, closeExec()
+		return nil, nil, true, closeExec()
 	}
 	for _, f := range fs {
 		switch f.number {
 		case 11:
 			if len(f.data) > 1<<20 {
-				return nil, false, failure(502, "Cursor tool arguments exceed size limit")
+				return nil, nil, false, failure(502, "Cursor tool arguments exceed size limit")
 			}
 			argsFields, err := pbFields(f.data)
 			if err != nil {
-				return nil, false, err
+				return nil, nil, false, err
 			}
 			name := pbText(argsFields, 5)
 			if name == "" {
@@ -632,18 +965,18 @@ func (st *runState) exec(data []byte, send func([]byte) error) (map[string]any, 
 					continue
 				}
 				if kv.wire != 2 {
-					return nil, false, failure(502, "Invalid Cursor tool argument entry")
+					return nil, nil, false, failure(502, "Invalid Cursor tool argument entry")
 				}
 				parts, err := pbFields(kv.data)
 				if err != nil {
-					return nil, false, err
+					return nil, nil, false, err
 				}
 				key := pbText(parts, 1)
 				var value any
 				if v := pbGet(parts, 2); v != nil {
 					value, err = pbAny(v.data)
 					if err != nil {
-						return nil, false, err
+						return nil, nil, false, err
 					}
 				}
 				args[key] = value
@@ -656,20 +989,28 @@ func (st *runState) exec(data []byte, send func([]byte) error) (map[string]any, 
 			identity := fmt.Sprintf("%d:%s", id, execID)
 			if prior, ok := st.seen[identity]; ok {
 				if prior != name+encoded {
-					return nil, false, failure(502, "Cursor changed a repeated tool call")
+					return nil, nil, false, failure(502, "Cursor changed a repeated tool call")
 				}
-				return nil, false, nil
+				return nil, nil, false, nil
 			}
 			st.seen[identity] = name + encoded
-			return map[string]any{"id": callID, "type": "function", "function": map[string]any{"name": name, "arguments": encoded}}, false, nil
+			call := map[string]any{"id": callID, "type": "function", "function": map[string]any{"name": name, "arguments": encoded}}
+			pexec := &pendingToolExec{
+				CallID:    callID,
+				Name:      name,
+				ArgsJSON:  encoded,
+				ExecID:    id,
+				ExecIDStr: execID,
+			}
+			return call, pexec, false, nil
 		case 36:
 			server := protobuf(nil).text(1, "magpie").text(2, "magpie").text(7, "connected")
 			for _, t := range st.tools {
 				server = server.bytes(5, toolDefinition(t))
 			}
-			return nil, true, answer(36, protobuf(nil).bytes(1, protobuf(nil).bytes(1, server)))
+			return nil, nil, true, answer(36, protobuf(nil).bytes(1, protobuf(nil).bytes(1, server)))
 		case 10:
-			return nil, false, answer(10, protobuf(nil).bytes(1, protobuf(nil).bytes(1, protobuf(nil).bytes(4, cursorEnvironment()))))
+			return nil, nil, false, answer(10, protobuf(nil).bytes(1, protobuf(nil).bytes(1, requestContext(st.tools))))
 		}
 	}
 	return unavailable()

@@ -7,14 +7,22 @@ Maintained fork of [spancerxing/cliproxyapi-cursor-plugin](https://github.com/sp
 
 [中文说明](README_CN.md)
 
-## What's new in v0.1.4
+## What's new in v0.2.0
+
+- **Parked HTTP/2 tool-call continuations**: parks open `/agent.v1.AgentService/Run` streams across tool turns and feeds `ExecClientMessage` tool results directly into the active stream, cutting multi-step tool-loop latency and avoiding fresh run cold starts.
+- **Native Anthropic `/v1/messages` & `/v1/messages/count_tokens`**: first-class Claude format support (`executor_input_formats`/`executor_output_formats` include `claude`), preserving thinking signatures and fixing CPA `adaptive` -> `xhigh` reasoning effort mismatches, plus fast local `executor.count_tokens`.
+- **Cross-turn `ConversationCheckpointUpdate` resume**: caches server checkpoints and resumes multi-turn conversations via `ResumeAction` for high prompt-cache hit rates.
+- **`emit_model_call_usage` (`f31`) early finish & real usage reporting**: surfaces Cursor's model-call usage metrics (including cache read/creation tokens) and finishes promptly without stalling on trailing cleanup (`0ms` tool-turn wait).
+- **Connect gzip framing & SWR caches**: compresses large Connect frames (`>= 1 KiB`) with gzip and serves model catalog / endpoint caches via stale-while-revalidate so requests never stall on TTL refreshes.
+- **Standard-mode parity (`fast=false` default)**: keeps Cursor's standard mode as the default while delivering faster tool-loop continuation TTFT, higher prompt-cache reuse, and lower tail latency.
+
+### Previous highlights (v0.1.4)
 
 - **Persistent HTTP/2 bidirectional streaming** over `/agent.v1.AgentService/Run` with connection reuse and automatic fallback to pooled HTTP/1.1 `RunSSE`/`BidiAppend`.
 - **Regional edge discovery** via `GetServerConfig` (defaulting immediately to `agentn.global.api5.cursor.sh` with async discovery and regional-error retry).
 - **Inline `pre_fetched_blobs`** (protobuf field 17, 4 MiB cap) to eliminate extra blob fetch round-trips.
 - **Deterministic `conversation_id`** across multi-turn chats for better prompt/context reuse.
-- **Asynchronous `TurnEnded` stream teardown** so `[DONE]` returns immediately without waiting on trailing cleanup.
-- **Keep-alive host HTTP callbacks**: dropped `http1_only` from CPA host HTTP requests so CPA no longer disables connection keep-alives.
+- **Asynchronous `TurnEnded` stream teardown** and keep-alive CPA host HTTP callbacks.
 
 ## Store installation
 
@@ -35,7 +43,7 @@ Once listed in the official registry, the third-party source is optional.
 
 ## Build from source
 
-Requires Go 1.23+, a C compiler and Make. Build on the same OS and CPU architecture as CPA:
+Requires Go 1.24+, a C compiler and Make. Build on the same OS and CPU architecture as CPA:
 
 ```sh
 git clone https://github.com/tuandinh0801/cliproxyapi-cursor-plugin.git

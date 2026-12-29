@@ -255,10 +255,33 @@ func readPBValue(data []byte, depth int, remaining *int) (any, error) {
 	}
 	return value, nil
 }
+
+const connectGzipThreshold = 1024
+
 func connectFrame(data []byte) []byte {
 	out := make([]byte, 5, len(data)+5)
 	binary.BigEndian.PutUint32(out[1:], uint32(len(data)))
 	return append(out, data...)
+}
+func connectFrameGzip(data []byte) []byte {
+	flags := byte(0)
+	payload := data
+	if len(data) >= connectGzipThreshold {
+		var buf bytes.Buffer
+		gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+		if err == nil {
+			_, werr := gz.Write(data)
+			cerr := gz.Close()
+			if werr == nil && cerr == nil && buf.Len() < len(data) {
+				flags = 1
+				payload = buf.Bytes()
+			}
+		}
+	}
+	out := make([]byte, 5, len(payload)+5)
+	out[0] = flags
+	binary.BigEndian.PutUint32(out[1:], uint32(len(payload)))
+	return append(out, payload...)
 }
 func readConnectFrame(reader io.Reader) (data []byte, end bool, err error) {
 	var head [5]byte

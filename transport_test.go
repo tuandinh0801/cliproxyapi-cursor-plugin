@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -40,7 +38,7 @@ func attachTestServer(p *pluginRuntime, srv *httptest.Server) {
 	}
 }
 
-func TestPrefetchedBlobsEncodingAndCap(t *testing.T) {
+func TestBuildRunDropsPrefetchAndSetsFlags(t *testing.T) {
 	conv := chatConversation{
 		Messages: [][]byte{
 			[]byte(`{"role":"system","content":"be brief"}`),
@@ -49,7 +47,7 @@ func TestPrefetchedBlobsEncodingAndCap(t *testing.T) {
 		Last:     "hello",
 		Estimate: 10,
 	}
-	first, blobs := buildRun(conv, nil, modelResolution{ID: "claude-opus-5-5"}, "cid-1")
+	first, blobs := buildRun(conv, []chatTool{{Name: "read", Description: "read file", Schema: map[string]any{"type": "object"}, SchemaText: `{"type":"object"}`}}, modelResolution{ID: "claude-opus-5-5"}, "cid-1")
 	outer, err := pbFields(first)
 	if err != nil {
 		t.Fatal(err)
@@ -58,64 +56,45 @@ func TestPrefetchedBlobsEncodingAndCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefetched := map[string][]byte{}
+	// Field 17 (pre_fetched_blobs) and field 12 (exclude_workspace_context) must NOT be sent.
 	for _, f := range runFields {
-		if f.number != 17 {
-			continue
+		if f.number == 17 {
+			t.Fatal("unexpected pre_fetched_blobs (f17) in AgentRunRequest")
 		}
-		entry, err := pbFields(f.data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id := pbGet(entry, 1)
-		val := pbGet(entry, 2)
-		if id == nil || len(id.data) != sha256.Size || val == nil {
-			t.Fatalf("malformed pre_fetched_blobs entry: %+v", entry)
-		}
-		sum := sha256.Sum256(val.data)
-		if !bytes.Equal(sum[:], id.data) {
-			t.Fatalf("pre_fetched_blobs sha256 mismatch")
-		}
-		prefetched[hex.EncodeToString(id.data)] = val.data
-	}
-	if len(prefetched) != len(blobs) {
-		t.Fatalf("expected %d prefetched blobs, got %d", len(blobs), len(prefetched))
-	}
-	for k, v := range blobs {
-		if !bytes.Equal(prefetched[k], v) {
-			t.Fatalf("missing or mismatched prefetched blob %s", k)
+		if f.number == 12 {
+			t.Fatal("unexpected exclude_workspace_context (f12) in AgentRunRequest")
 		}
 	}
-
-	// Verify 4 MiB cap skips oversized blob while still prefetching smaller ones and keeping all in blobs map.
-	huge := bytes.Repeat([]byte("A"), maxPrefetchedBlobBytes+1024)
-	convCap := chatConversation{
-		Messages: [][]byte{huge, []byte(`{"role":"user","content":"small"}`)},
-		Last:     "small",
-		Estimate: 100,
+	// Field 37 (emit_model_call_usage) must be 1.
+	if pbNum(runFields, 37) != 1 {
+		t.Fatalf("expected emit_model_call_usage (f37)=1, got %d", pbNum(runFields, 37))
 	}
-	firstCap, blobsCap := buildRun(convCap, nil, modelResolution{ID: "claude-opus-5-5"}, "cid-2")
-	outerCap, _ := pbFields(firstCap)
-	runCap, _ := pbFields(pbGet(outerCap, 1).data)
-	totalPrefetched := 0
-	countPrefetched := 0
-	for _, f := range runCap {
-		if f.number != 17 {
-			continue
+	// Verify all blobs are still present in the local map for KV_GET_BLOB responses.
+	if len(blobs) != 4 {
+		t.Fatalf("expected 4 blobs (2 messages + user + turn), got %d", len(blobs))
+	}
+	// Verify RequestContext completeness flags and disabled built-in tools.
+	actionFields, err := pbFields(pbGet(runFields, 2).data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumeFields, err := pbFields(pbGet(actionFields, 2).data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rcFields, err := pbFields(pbGet(resumeFields, 2).data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flagField := range []int{33, 36, 39, 40, 41, 42, 43, 44, 45} {
+		if f := pbGet(rcFields, flagField); f == nil || f.n != 1 {
+			t.Fatalf("expected RequestContext flag f%d=1, got %+v", flagField, f)
 		}
-		entry, _ := pbFields(f.data)
-		totalPrefetched += len(pbGet(entry, 2).data)
-		countPrefetched++
 	}
-	if totalPrefetched > maxPrefetchedBlobBytes {
-		t.Fatalf("prefetched bytes %d exceeded cap %d", totalPrefetched, maxPrefetchedBlobBytes)
-	}
-	if countPrefetched == 0 || countPrefetched >= len(blobsCap) {
-		t.Fatalf("expected partial prefetch with cap, got %d of %d", countPrefetched, len(blobsCap))
-	}
-	hugeSum := sha256.Sum256(huge)
-	if _, ok := blobsCap[hex.EncodeToString(hugeSum[:])]; !ok {
-		t.Fatal("oversized blob missing from fallback blobs map")
+	for _, disabledField := range []int{17, 24, 35, 50} {
+		if f := pbGet(rcFields, disabledField); f == nil || f.n != 0 {
+			t.Fatalf("expected RequestContext disabled tool f%d=0, got %+v", disabledField, f)
+		}
 	}
 }
 
@@ -328,8 +307,8 @@ func TestH2BidiStreamingPrefetchReuseAndImmediateTeardown(t *testing.T) {
 	if sawProto.Load() != 2 {
 		t.Fatalf("expected HTTP/2 (ProtoMajor=2), got %d", sawProto.Load())
 	}
-	if sawPrefetched.Load() == 0 {
-		t.Fatal("expected pre_fetched_blobs (field 17) on H2 Run")
+	if sawPrefetched.Load() != 0 {
+		t.Fatalf("expected 0 pre_fetched_blobs (field 17) on H2 Run, got %d", sawPrefetched.Load())
 	}
 	mu.Lock()
 	gotBlobs := lastGetBlobCount

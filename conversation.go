@@ -316,38 +316,29 @@ func cursorEnvironment() protobuf {
 	return protobuf(nil).text(1, runtime.GOOS).text(2, os.TempDir()).text(10, "UTC")
 }
 
-const maxPrefetchedBlobBytes = 4 << 20
-
-func buildRun(conv chatConversation, tools []chatTool, model modelResolution, id string) ([]byte, map[string][]byte) {
-	blobs := map[string][]byte{}
-	type blobEntry struct {
-		sum  []byte
-		data []byte
-	}
-	ordered := make([]blobEntry, 0, len(conv.Messages)+2)
-	put := func(data []byte) []byte {
-		sum := sha256.Sum256(data)
-		key := hex.EncodeToString(sum[:])
-		if _, exists := blobs[key]; !exists {
-			blobs[key] = data
-			ordered = append(ordered, blobEntry{sum: append([]byte(nil), sum[:]...), data: data})
-		}
-		return sum[:]
-	}
-	var state protobuf
-	for _, m := range conv.Messages {
-		state = state.bytes(1, put(m))
-	}
-	mid := randomID()
-	user := protobuf(nil).text(1, conv.Last).text(2, mid).uint(4, 1)
-	turn := protobuf(nil).bytes(1, protobuf(nil).bytes(1, put(user)).text(10, mid))
-	state = state.bytes(8, put(turn)).uint(10, 1).text(22, agentClientType)
+// requestContext populates Cursor's RequestContext with environment, MCP tools,
+// disabled built-in editor tools (web_search=17, web_fetch=24, read_lints=35,
+// search_conversations=50), and all 9 *_info_complete=true flags so Cursor
+// skips pre-LLM RequestContextArgs (exec 10) handshakes.
+func requestContext(tools []chatTool) protobuf {
 	rc := protobuf(nil).bytes(4, cursorEnvironment())
+	for _, t := range tools {
+		rc = rc.bytes(7, toolDefinition(t))
+	}
+	for _, f := range []int{17, 24, 35, 50} {
+		rc = rc.uint(f, 0)
+	}
+	for _, f := range []int{33, 36, 39, 40, 41, 42, 43, 44, 45} {
+		rc = rc.uint(f, 1)
+	}
+	return rc
+}
+
+func buildRunRequestProto(state protobuf, tools []chatTool, model modelResolution, id string) []byte {
+	rc := requestContext(tools)
 	var mcp protobuf
 	for _, t := range tools {
-		d := toolDefinition(t)
-		rc = rc.bytes(7, d)
-		mcp = mcp.bytes(1, d)
+		mcp = mcp.bytes(1, toolDefinition(t))
 	}
 	action := protobuf(nil).bytes(2, protobuf(nil).bytes(2, rc))
 	details := protobuf(nil).text(1, model.ID).text(3, model.ID).text(4, model.ID)
@@ -359,17 +350,175 @@ func buildRun(conv chatConversation, tools []chatTool, model modelResolution, id
 	for _, p := range model.Params {
 		requested = requested.bytes(3, protobuf(nil).text(1, p.ID).text(2, p.Value))
 	}
-	run := protobuf(nil).bytes(1, state).bytes(2, action).bytes(3, details).bytes(4, mcp).text(5, id).bytes(9, requested)
-	prefetchedBytes := 0
-	for _, entry := range ordered {
-		if prefetchedBytes+len(entry.data) > maxPrefetchedBlobBytes {
+	// Do NOT send pre_fetched_blobs (f17) — empirically ignored on agentn.us and
+	// causes duplicate uploads. Do NOT send exclude_workspace_context (f12) —
+	// rejected on team accounts with invalid_argument.
+	// Set emit_model_call_usage (f37) so Cursor emits ModelCallCompletedUpdate (f31)
+	// with real usage on both text-final and tool-call turns.
+	run := protobuf(nil).
+		bytes(1, state).
+		bytes(2, action).
+		bytes(3, details).
+		bytes(4, mcp).
+		text(5, id).
+		bytes(9, requested).
+		uint(19, 1).
+		uint(37, 1)
+	return protobuf(nil).bytes(1, run)
+}
+
+func buildRun(conv chatConversation, tools []chatTool, model modelResolution, id string) ([]byte, map[string][]byte) {
+	blobs := map[string][]byte{}
+	put := func(data []byte) []byte {
+		sum := sha256.Sum256(data)
+		key := hex.EncodeToString(sum[:])
+		if _, exists := blobs[key]; !exists {
+			blobs[key] = data
+		}
+		return sum[:]
+	}
+	var state protobuf
+	for _, m := range conv.Messages {
+		state = state.bytes(1, put(m))
+	}
+	mid := randomID()
+	user := protobuf(nil).text(1, conv.Last).text(2, mid).uint(4, 1)
+	turn := protobuf(nil).bytes(1, protobuf(nil).bytes(1, put(user)).text(10, mid))
+	state = state.bytes(8, put(turn)).uint(10, 1).text(22, agentClientType)
+	return buildRunRequestProto(state, tools, model, id), blobs
+}
+
+// buildResumeRun appends only the new user message blob hashes (f1) and a new
+// Turn proto hash (f8) onto raw ConversationCheckpointUpdate bytes and sends via
+// ConversationAction.resume_action (f2), preserving server-side signed blobs.
+func buildResumeRun(cpRaw []byte, cpBlobs map[string][]byte, newUserMsgs [][]byte, lastText string, tools []chatTool, model modelResolution, id string) ([]byte, map[string][]byte) {
+	blobs := make(map[string][]byte, len(cpBlobs)+len(newUserMsgs)+2)
+	for k, v := range cpBlobs {
+		blobs[k] = v
+	}
+	put := func(data []byte) []byte {
+		sum := sha256.Sum256(data)
+		key := hex.EncodeToString(sum[:])
+		if _, exists := blobs[key]; !exists {
+			blobs[key] = data
+		}
+		return sum[:]
+	}
+	state := append(protobuf(nil), cpRaw...)
+	for _, m := range newUserMsgs {
+		state = state.bytes(1, put(m))
+	}
+	mid := randomID()
+	user := protobuf(nil).text(1, lastText).text(2, mid).uint(4, 1)
+	turn := protobuf(nil).bytes(1, protobuf(nil).bytes(1, put(user)).text(10, mid))
+	state = state.bytes(8, put(turn))
+	return buildRunRequestProto(state, tools, model, id), blobs
+}
+
+func messagesDigest(msgs [][]byte) string {
+	h := sha256.New()
+	for _, m := range msgs {
+		var lenBuf [4]byte
+		lenBuf[0] = byte(len(m) >> 24)
+		lenBuf[1] = byte(len(m) >> 16)
+		lenBuf[2] = byte(len(m) >> 8)
+		lenBuf[3] = byte(len(m))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(m)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func toolsDigest(tools []chatTool) string {
+	h := sha256.New()
+	for _, t := range tools {
+		_, _ = h.Write([]byte(t.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(t.Description))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(t.SchemaText))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// extractToolContinuation checks whether chat ends with a pure tool-result
+// continuation answering the immediately preceding assistant tool_calls message.
+// If so, it returns the call IDs, tool results, and canonical prefix digest of
+// all messages strictly before that assistant turn.
+func extractToolContinuation(chat chatRequest, tools []chatTool) *toolContinuation {
+	joined := joinAssistantCalls(chat.Messages)
+	if len(joined) < 2 {
+		return nil
+	}
+	// Walk backwards over trailing role=="tool" messages.
+	toolStart := len(joined)
+	for toolStart > 0 && str(joined[toolStart-1]["role"]) == "tool" {
+		toolStart--
+	}
+	if toolStart == len(joined) || toolStart == 0 {
+		return nil
+	}
+	asstIdx := toolStart - 1
+	asst := joined[asstIdx]
+	if str(asst["role"]) != "assistant" {
+		return nil
+	}
+	rawCalls := array(asst["tool_calls"])
+	if len(rawCalls) == 0 {
+		return nil
+	}
+
+	callIDs := make([]string, 0, len(rawCalls))
+	callsByID := make(map[string]string, len(rawCalls))
+	for _, raw := range rawCalls {
+		call := object(raw)
+		if kind := str(call["type"]); kind != "" && kind != "function" {
 			continue
 		}
-		prefetchedBytes += len(entry.data)
-		run = run.bytes(17, protobuf(nil).bytes(1, entry.sum).bytes(2, entry.data))
+		id := str(call["id"])
+		if id == "" {
+			return nil
+		}
+		fn := object(call["function"])
+		if _, dup := callsByID[id]; dup {
+			return nil
+		}
+		callIDs = append(callIDs, id)
+		callsByID[id] = str(fn["name"])
 	}
-	run = run.uint(19, 1)
-	return protobuf(nil).bytes(1, run), blobs
+	if len(callIDs) == 0 {
+		return nil
+	}
+
+	results := make(map[string]toolResultInput, len(joined)-toolStart)
+	for _, m := range joined[toolStart:] {
+		id := str(m["tool_call_id"])
+		if _, expected := callsByID[id]; !expected {
+			return nil
+		}
+		results[id] = toolResultInput{
+			Text:    textOf(m["content"]),
+			IsError: m["is_error"] == true || m["isError"] == true,
+		}
+	}
+	if len(results) != len(callIDs) {
+		return nil
+	}
+
+	prefixChat := chat
+	prefixChat.Messages = joined[:asstIdx]
+	prefixConv, err := conversation(prefixChat, tools)
+	if err != nil {
+		return nil
+	}
+	return &toolContinuation{
+		CallIDs:      callIDs,
+		CallsByID:    callsByID,
+		Results:      results,
+		BaseMessages: prefixConv.Messages,
+		BaseDigest:   messagesDigest(prefixConv.Messages),
+	}
 }
 func uuidFromSHA256(sum [32]byte) string {
 	b := sum[:16]

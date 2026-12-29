@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -266,13 +269,44 @@ func parseModels(raw []byte, ids map[string]bool) ([]modelEntry, error) {
 	return entries, nil
 }
 func (p *pluginRuntime) catalog(s *requestScope, token string) ([]modelEntry, error) {
+	return p.catalogWithProxy(s, token, "")
+}
+
+func (p *pluginRuntime) catalogWithProxy(s *requestScope, token, proxyURL string) ([]modelEntry, error) {
 	key := digest(token)
 	p.mu.Lock()
 	cached, ok := p.models[key]
-	p.mu.Unlock()
-	if ok && p.now().Sub(cached.At) < 10*time.Minute {
+	now := p.now()
+	if ok && now.Sub(cached.At) < 10*time.Minute {
+		p.mu.Unlock()
 		return cached.Entries, nil
 	}
+	// Stale-While-Revalidate: serve cached entries immediately and refresh
+	// asynchronously via direct HTTP client so user requests never stall on
+	// 10-minute AvailableModels TTL expiry (+1,346ms).
+	if ok && !p.useHostRun {
+		already := p.catalogRefreshing[key]
+		if !already {
+			p.catalogRefreshing[key] = true
+		}
+		entries := cached.Entries
+		p.mu.Unlock()
+		if !already {
+			go func() {
+				defer func() {
+					p.mu.Lock()
+					delete(p.catalogRefreshing, key)
+					p.mu.Unlock()
+				}()
+				bgCtx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+				defer cancel()
+				_, _ = p.fetchCatalogDirect(bgCtx, token, proxyURL)
+			}()
+		}
+		return entries, nil
+	}
+	p.mu.Unlock()
+
 	var usable map[string]any
 	var usableErr error
 	ready := make(chan struct{})
@@ -285,6 +319,51 @@ func (p *pluginRuntime) catalog(s *requestScope, token string) ([]modelEntry, er
 	if err != nil {
 		return nil, err
 	}
+	return p.storeCatalog(key, picker, usable, usableErr)
+}
+
+func (p *pluginRuntime) fetchCatalogDirect(ctx context.Context, token, proxyURL string) ([]modelEntry, error) {
+	key := digest(token)
+	client := p.directClient(proxyURL)
+	doJSON := func(path string, body any) (map[string]any, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiBaseURL()+path, bytes.NewReader(encodeJSON(body)))
+		if err != nil {
+			return nil, err
+		}
+		req.Header = headersWithType(token, catalogClientType)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxWireBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > maxWireBytes {
+			return nil, failure(502, "Cursor JSON response exceeds the size limit")
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, connectError(resp.StatusCode, raw)
+		}
+		return jsonObject(raw)
+	}
+	var usable map[string]any
+	var usableErr error
+	ready := make(chan struct{})
+	go func() {
+		usable, usableErr = doJSON("/agent.v1.AgentService/GetUsableModels", map[string]any{})
+		close(ready)
+	}()
+	picker, err := doJSON("/aiserver.v1.AiService/AvailableModels", map[string]any{"useModelParameters": true, "doNotUseMarkdown": true})
+	<-ready
+	if err != nil {
+		return nil, err
+	}
+	return p.storeCatalog(key, picker, usable, usableErr)
+}
+
+func (p *pluginRuntime) storeCatalog(key string, picker, usable map[string]any, usableErr error) ([]modelEntry, error) {
 	var ids map[string]bool
 	if usableErr == nil {
 		for _, raw := range array(usable["models"]) {

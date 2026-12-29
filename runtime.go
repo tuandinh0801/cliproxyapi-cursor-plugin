@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const version = "0.1.4"
+const version = "0.2.0"
 const pluginID = "spx-cursor"
 const pluginLogo = "https://raw.githubusercontent.com/tuandinh0801/cliproxyapi-cursor-plugin/main/assets/cursor.png"
 const cursorAPI = "https://api2.cursor.sh"
@@ -101,6 +101,8 @@ type rpcRequest struct {
 	State          string
 	Model          string
 	Format         string
+	SourceFormat   string
+	Headers        http.Header
 	Payload        []byte
 	CallbackID     string `json:"host_callback_id"`
 	StreamID       string `json:"stream_id"`
@@ -132,49 +134,73 @@ func parseRequest(raw []byte, method string) (rpcRequest, error) {
 }
 
 type pluginRuntime struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	mu               sync.Mutex
-	closed           bool
-	scopes           map[*requestScope]struct{}
-	logins           map[string]*loginFlow
-	managementBase   string
-	resourceBase     string
-	models           map[string]modelCache
-	keys             map[string]keyCache
-	now              func() time.Time
-	transportMu      sync.Mutex
-	clients          map[string]*http.Client
-	clientFactory    func(proxyURL string) *http.Client
-	configProxy      string
-	hostProxy        string
-	agentEndpoints   map[string]agentEndpointCache
-	h1FallbackUntil  map[string]time.Time
-	apiBase          string
-	agentDefaultHost string
-	forceH1          bool
-	useHostRun       bool
+	ctx                context.Context
+	cancel             context.CancelFunc
+	mu                 sync.Mutex
+	closed             bool
+	scopes             map[*requestScope]struct{}
+	logins             map[string]*loginFlow
+	managementBase     string
+	resourceBase       string
+	models             map[string]modelCache
+	catalogRefreshing  map[string]bool
+	keys               map[string]keyCache
+	now                func() time.Time
+	transportMu        sync.Mutex
+	clients            map[string]*http.Client
+	clientFactory      func(proxyURL string) *http.Client
+	configProxy        string
+	hostProxy          string
+	agentEndpoints     map[string]agentEndpointCache
+	endpointRefreshing map[string]bool
+	regionalRejected   map[string]bool
+	globalOK           map[string]bool
+	h1FallbackUntil    map[string]time.Time
+	sessions           *sessionStore
+	checkpoints        *checkpointStore
+	f31ToolWait        time.Duration
+	apiBase            string
+	agentDefaultHost   string
+	forceH1            bool
+	useHostRun         bool
 }
 
 func newRuntime() *pluginRuntime {
 	ctx, cancel := context.WithCancel(context.Background())
+	nowFn := time.Now
 	return &pluginRuntime{
-		ctx:             ctx,
-		cancel:          cancel,
-		scopes:          make(map[*requestScope]struct{}),
-		logins:          make(map[string]*loginFlow),
-		models:          make(map[string]modelCache),
-		keys:            make(map[string]keyCache),
-		now:             time.Now,
-		clients:         make(map[string]*http.Client),
-		agentEndpoints:  make(map[string]agentEndpointCache),
-		h1FallbackUntil: make(map[string]time.Time),
+		ctx:                ctx,
+		cancel:             cancel,
+		scopes:             make(map[*requestScope]struct{}),
+		logins:             make(map[string]*loginFlow),
+		models:             make(map[string]modelCache),
+		catalogRefreshing:  make(map[string]bool),
+		keys:               make(map[string]keyCache),
+		now:                nowFn,
+		clients:            make(map[string]*http.Client),
+		agentEndpoints:     make(map[string]agentEndpointCache),
+		endpointRefreshing: make(map[string]bool),
+		regionalRejected:   make(map[string]bool),
+		globalOK:           make(map[string]bool),
+		h1FallbackUntil:    make(map[string]time.Time),
+		sessions:           newSessionStore(nowFn),
+		checkpoints:        newCheckpointStore(nowFn),
+		// Cursor emits a tool step's ModelCallCompletedUpdate (f31) only AFTER
+		// the caller sends ExecClientMessage(tool_result) on the next turn;
+		// waiting on tool turns stalls 600ms/step for nothing, so default is 0.
+		f31ToolWait: 0,
 	}
 }
 func (p *pluginRuntime) stop() {
 	p.mu.Lock()
 	p.closed = true
 	p.mu.Unlock()
+	if p.sessions != nil {
+		p.sessions.closeAll()
+	}
+	if p.checkpoints != nil {
+		p.checkpoints.clear()
+	}
 	p.cancel()
 	p.closeDirectClients()
 }
@@ -222,8 +248,10 @@ func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCal
 		value = map[string]any{"Provider": "cursor", "Models": []any{}}
 	case "quota.describe":
 		value = map[string]any{"supported_providers": []string{"cursor"}, "display_name": "Cursor subscription", "supports_reset": false}
-	case "quota.reset", "executor.count_tokens", "executor.http_request":
+	case "quota.reset", "executor.http_request":
 		err = failure(501, "Cursor does not support this operation: %s", method)
+	case "executor.count_tokens":
+		value, err = p.countTokens(req)
 	case "management.register":
 		value = p.registerManagement(req)
 	case "management.handle":
@@ -266,7 +294,7 @@ func dispatch(p *pluginRuntime, method string, raw json.RawMessage, host hostCal
 	return resultEnvelope(value)
 }
 func registration() any {
-	return map[string]any{"schema_version": 1, "metadata": map[string]any{"Name": "Cursor", "Version": version, "Author": "spx", "GitHubRepository": "https://github.com/tuandinh0801/cliproxyapi-cursor-plugin", "Logo": pluginLogo, "ConfigFields": []any{}}, "capabilities": map[string]any{"management_api": true, "auth_provider": true, "model_provider": true, "quota_provider": true, "executor": true, "executor_model_scope": "oauth", "executor_input_formats": []string{"chat-completions"}, "executor_output_formats": []string{"chat-completions"}}}
+	return map[string]any{"schema_version": 1, "metadata": map[string]any{"Name": "Cursor", "Version": version, "Author": "spx", "GitHubRepository": "https://github.com/tuandinh0801/cliproxyapi-cursor-plugin", "Logo": pluginLogo, "ConfigFields": []any{}}, "capabilities": map[string]any{"management_api": true, "auth_provider": true, "model_provider": true, "quota_provider": true, "executor": true, "executor_model_scope": "oauth", "executor_input_formats": []string{"openai", "claude"}, "executor_output_formats": []string{"openai", "claude"}}}
 }
 func randomID() string {
 	var b [16]byte

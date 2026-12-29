@@ -35,11 +35,14 @@ func TestNativeRegistrationAndErrorsWithoutNode(t *testing.T) {
 	if str(object(object(result["result"])["metadata"])["Version"]) != version {
 		t.Fatal("wrong version")
 	}
-	for _, method := range []string{"executor.count_tokens", "executor.http_request", "quota.reset"} {
+	for _, method := range []string{"executor.http_request", "quota.reset"} {
 		result := invokeNative(t, p, method, map[string]any{}, nil)
 		if num(object(result["error"])["http_status"]) != 501 {
 			t.Fatal(result)
 		}
+	}
+	if ct := invokeNative(t, p, "executor.count_tokens", map[string]any{"Format": "claude", "Payload": []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}, nil); ct["ok"] != true {
+		t.Fatal(ct)
 	}
 	p.stop()
 	if invokeNative(t, p, "model.static", map[string]any{}, nil)["ok"] != false {
